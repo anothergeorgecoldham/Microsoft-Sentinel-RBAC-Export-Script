@@ -49,7 +49,7 @@ Prerequisites:
 Install prerequisites if needed:
 Install-Module Az -Scope CurrentUser -Repository PSGallery
 
-Output columns include subscription, resource group, workspace, Sentinel onboarding state, direct workspace-scope RBAC assignment details, principal details, and notes.
+Output columns include subscription, resource group, workspace, Sentinel detection resource, direct workspace-scope RBAC assignment details, principal details, and notes.
 #>
 
 #Requires -Version 5.1
@@ -86,21 +86,59 @@ function Write-Status {
     Write-Information -MessageData $Message -InformationAction Continue
 }
 
-function Test-AzResourceNotFoundError {
+function Get-ObjectPropertyValue {
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [AllowNull()]
+        [object]$InputObject,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PropertyName
+    )
+
+    if ($null -eq $InputObject) {
+        return $null
+    }
+
+    $property = $InputObject.PSObject.Properties |
+        Where-Object { $_.Name -ieq $PropertyName } |
+        Select-Object -First 1
+
+    if ($property) {
+        return $property.Value
+    }
+
+    return $null
+}
+
+function Get-SentinelWorkspaceSolution {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [System.Management.Automation.ErrorRecord]$ErrorRecord
+        [object]$Workspace,
+
+        [Parameter(Mandatory = $true)]
+        [string]$WorkspaceScope,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [object[]]$SecurityInsightsSolutions
     )
 
-    $errorMessages = @($ErrorRecord.Exception.Message)
-    if ($null -ne $ErrorRecord.ErrorDetails -and -not [string]::IsNullOrWhiteSpace($ErrorRecord.ErrorDetails.Message)) {
-        $errorMessages += $ErrorRecord.ErrorDetails.Message
+    foreach ($solution in $SecurityInsightsSolutions) {
+        $solutionWorkspaceResourceId = Get-ObjectPropertyValue -InputObject $solution.Properties -PropertyName "workspaceResourceId"
+        if ($solutionWorkspaceResourceId -and ($solutionWorkspaceResourceId -eq $WorkspaceScope)) {
+            return $solution
+        }
+
+        $expectedSolutionName = "SecurityInsights($($Workspace.Name))"
+        if (($solution.Name -eq $expectedSolutionName) -and ($solution.ResourceGroupName -eq $Workspace.ResourceGroupName)) {
+            return $solution
+        }
     }
 
-    $errorText = $errorMessages -join "`n"
-
-    $errorText -match "(?i)\b(not\s+found|could\s+not\s+be\s+found|resource\s+not\s+found|StatusCode:\s*404|Code:\s*NotFound)\b"
+    return $null
 }
 
 function ConvertTo-SentinelRbacExportRow {
@@ -116,7 +154,7 @@ function ConvertTo-SentinelRbacExportRow {
         [string]$WorkspaceScope,
 
         [Parameter(Mandatory = $true)]
-        [object]$SentinelOnboardingState,
+        [object]$SentinelDetectionResource,
 
         [Parameter()]
         [AllowNull()]
@@ -136,7 +174,7 @@ function ConvertTo-SentinelRbacExportRow {
         WorkspaceLocation   = $Workspace.Location
         WorkspaceSku        = $Workspace.Sku
         WorkspaceScope      = $WorkspaceScope
-        SentinelState       = $SentinelOnboardingState.Name
+        SentinelState       = $SentinelDetectionResource.Name
         RoleName            = if ($RoleAssignment) { $RoleAssignment.RoleDefinitionName } else { $null }
         RoleAssignmentId    = if ($RoleAssignment) { $RoleAssignment.RoleAssignmentId } else { $null }
         RoleAssignmentScope = if ($RoleAssignment) { $RoleAssignment.Scope } else { $null }
@@ -229,24 +267,20 @@ $results = @(foreach ($subscription in $subscriptions) {
     Set-AzContext -SubscriptionId $subscription.Id -Scope Process -ErrorAction Stop | Out-Null
 
     $workspaces = @(Get-AzOperationalInsightsWorkspace -ErrorAction Stop)
+    $securityInsightsSolutions = @(Get-AzResource -ResourceType "Microsoft.OperationsManagement/solutions" -ErrorAction Stop |
+        Where-Object {
+            ($_.Name -like "SecurityInsights(*)") -or
+            ((Get-ObjectPropertyValue -InputObject $_.Plan -PropertyName "Product") -eq "OMSGallery/SecurityInsights")
+        })
 
     foreach ($workspace in $workspaces) {
         $scope = "/subscriptions/$($subscription.Id)/resourceGroups/$($workspace.ResourceGroupName)/providers/Microsoft.OperationalInsights/workspaces/$($workspace.Name)"
-        $sentinelOnboardingStateResourceId = "$scope/providers/Microsoft.SecurityInsights/onboardingStates/default"
-        try {
-            $sentinelOnboardingState = Get-AzResource `
-                -ResourceId $sentinelOnboardingStateResourceId `
-                -ErrorAction Stop
-        }
-        catch {
-            if (Test-AzResourceNotFoundError -ErrorRecord $_) {
-                continue
-            }
+        $sentinelDetectionResource = Get-SentinelWorkspaceSolution `
+            -Workspace $workspace `
+            -WorkspaceScope $scope `
+            -SecurityInsightsSolutions $securityInsightsSolutions
 
-            throw "Failed to read Sentinel onboarding state '$sentinelOnboardingStateResourceId'. $($_.Exception.Message)"
-        }
-
-        if (-not $sentinelOnboardingState) {
+        if (-not $sentinelDetectionResource) {
             continue
         }
 
@@ -259,7 +293,7 @@ $results = @(foreach ($subscription in $subscriptions) {
                 -Subscription $subscription `
                 -Workspace $workspace `
                 -WorkspaceScope $scope `
-                -SentinelOnboardingState $sentinelOnboardingState `
+                -SentinelDetectionResource $sentinelDetectionResource `
                 -Notes "No role assignments returned at the workspace scope. Check subscription or resource group scopes for inherited access."
 
             continue
@@ -270,7 +304,7 @@ $results = @(foreach ($subscription in $subscriptions) {
                 -Subscription $subscription `
                 -Workspace $workspace `
                 -WorkspaceScope $scope `
-                -SentinelOnboardingState $sentinelOnboardingState `
+                -SentinelDetectionResource $sentinelDetectionResource `
                 -RoleAssignment $roleAssignment
         }
     }
