@@ -72,7 +72,7 @@ The CSV includes:
 - Subscription name and ID
 - Resource group
 - Workspace name, location, SKU, and resource scope
-- Sentinel onboarding state
+- Sentinel detection resource
 - Direct workspace-scope RBAC role assignment details
 - Principal name, sign-in name, object ID, and type
 - Notes for workspaces with no direct workspace-scope assignments
@@ -86,7 +86,7 @@ The script is designed to be safe for assessment use:
 - Azure context changes use `Set-AzContext -Scope Process`.
 - Subscription IDs are validated before use.
 - Output paths are validated before writing.
-- Non-404 errors while checking Sentinel onboarding state are surfaced rather than silently ignored.
+- Sentinel workspaces are detected using the `Microsoft.OperationsManagement/solutions` `SecurityInsights(...)` solution resource, avoiding region-specific Sentinel onboarding API calls.
 - Local file and folder creation supports PowerShell `-WhatIf`.
 
 ## Important limitation
